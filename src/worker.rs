@@ -1,10 +1,13 @@
 //! Thread that talks to the mouse on behalf of the window (the UI never blocks waiting on USB).
 
 use crate::config::{Config, Storage};
-use crate::device::{self, Battery, Device, DpiCaps, Link, OnboardSummary, SW_UI};
+use crate::device::{self, Battery, DevEvent, Device, DpiCaps, Link, OnboardSummary, SW_UI};
+use crate::hid;
+use crate::hidpp::Error;
 use crate::onboard;
-use hidapi::HidApi;
-use std::sync::mpsc::{self, Receiver, Sender};
+use crate::sys;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -25,20 +28,30 @@ pub enum Cmd {
     Save(Config),
     Battery,
     Restore,
+    RestartDongle,
 }
 
 pub enum Evt {
     Snapshot(Box<Snapshot>),
-    Missing(String),
+    /// No usable mouse. `stuck` = the dongle is there but needs a restart.
+    Missing { why: String, stuck: bool },
     Offline,
     Battery(Battery),
     Done { ok: bool, msg: String },
 }
 
 struct Worker {
-    api: Option<HidApi>,
     dev: Option<Device>,
+    /// Interfaces present in the last search, to notice when something is plugged in or out.
+    seen: Vec<String>,
+    /// When to search again, once the devices settle.
+    search_at: Option<Instant>,
 }
+
+/// How often to check on the connection while there's nothing else to do.
+const CHECK_EVERY: Duration = Duration::from_millis(500);
+/// The dongle shows up in several pieces: wait until they're all there.
+const SETTLE: Duration = Duration::from_millis(700);
 
 pub fn spawn(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
     let (tx_cmd, rx_cmd) = mpsc::channel::<Cmd>();
@@ -46,12 +59,20 @@ pub fn spawn(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
     std::thread::Builder::new()
         .name("pluma-hid".into())
         .spawn(move || {
-            let mut w = Worker { api: None, dev: None };
+            let mut w = Worker { dev: None, seen: Vec::new(), search_at: None };
             let emit = |e: Evt| {
                 let _ = tx_evt.send(e);
                 ctx.request_repaint();
             };
-            while let Ok(mut cmd) = rx_cmd.recv() {
+            loop {
+                let mut cmd = match rx_cmd.recv_timeout(CHECK_EVERY) {
+                    Ok(c) => c,
+                    Err(RecvTimeoutError::Timeout) => {
+                        w.watch(&emit);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
                 // If DPI previews piled up, only the last one matters.
                 while let Cmd::Preview(_) = cmd {
                     match rx_cmd.try_recv() {
@@ -77,6 +98,21 @@ pub fn spawn(ctx: egui::Context) -> (Sender<Cmd>, Receiver<Evt>) {
                         let ok = r.is_ok();
                         emit(Evt::Done { ok, msg: r.unwrap_or_else(|e| e) });
                         w.refresh(&emit);
+                    }
+                    Cmd::RestartDongle => {
+                        // Windows can't restart it while anyone has it open, the agent included.
+                        w.dev = None;
+                        sys::hold_agent(true);
+                        std::thread::sleep(Duration::from_millis(300));
+                        let r = device::restart_dongle();
+                        sys::hold_agent(false);
+                        crate::log::write(&format!("restart dongle → {r:?}"));
+                        let (ok, msg) = match r {
+                            Ok(()) => (true, "Dongle restarted.".to_string()),
+                            Err(e) => (false, e),
+                        };
+                        emit(Evt::Done { ok, msg });
+                        w.search_at = Some(Instant::now() + 2 * SETTLE);
                     }
                     Cmd::Restore => {
                         let r = w.restore();
@@ -121,13 +157,8 @@ fn offline_snapshot(d: &Device) -> Snapshot {
 }
 
 impl Worker {
+    /// Reads everything about the mouse again, looking for it if needed.
     fn refresh(&mut self, emit: &dyn Fn(Evt)) {
-        if self.api.is_none() {
-            match HidApi::new() {
-                Ok(a) => self.api = Some(a),
-                Err(e) => return emit(Evt::Missing(format!("Couldn't initialize HID: {e}"))),
-            }
-        }
         if let Some(d) = &mut self.dev {
             match d.check() {
                 Ok(()) => return emit(Evt::Snapshot(Box::new(snapshot(d)))),
@@ -135,16 +166,69 @@ impl Worker {
                 Err(_) => self.dev = None, // unplugged: search again
             }
         }
-        let api = self.api.as_mut().expect("api");
-        let _ = api.refresh_devices();
-        match device::discover(api, SW_UI) {
-            Ok(mut d) => {
-                let s = if d.online { snapshot(&mut d) } else { offline_snapshot(&d) };
-                self.dev = Some(d);
+        match self.find() {
+            Ok(d) => {
+                let s = if d.online { snapshot(d) } else { offline_snapshot(d) };
                 emit(Evt::Snapshot(Box::new(s)));
             }
-            Err(e) => emit(Evt::Missing(e.to_string())),
+            Err(e) => emit(Evt::Missing { why: e.to_string(), stuck: matches!(e, Error::DongleStuck(_)) }),
         }
+    }
+
+    fn find(&mut self) -> Result<&mut Device, Error> {
+        self.dev = None;
+        self.search_at = None;
+        self.seen = hid::interfaces();
+        let mut d = device::discover(&self.seen, SW_UI)?;
+        d.enable_receiver_notifications();
+        Ok(self.dev.insert(d))
+    }
+
+    /// Runs while idle: notices right away when the mouse or the dongle come and go. Letting go
+    /// of an unplugged dongle quickly matters, since Windows can't bring it back until we do.
+    fn watch(&mut self, emit: &dyn Fn(Evt)) {
+        let mut refresh = false;
+        while let Some(d) = &mut self.dev {
+            match d.poll_event(Some(Duration::ZERO), None) {
+                Ok(Some(DevEvent::Battery(b))) => emit(Evt::Battery(b)),
+                Ok(Some(DevEvent::Link(true) | DevEvent::Reconfigure)) => refresh = true,
+                Ok(Some(DevEvent::Link(false))) => emit(Evt::Offline),
+                Ok(Some(DevEvent::Other)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    self.dev = None;
+                    self.search_at = Some(Instant::now() + SETTLE);
+                    emit(Evt::Offline);
+                }
+            }
+        }
+        if self.search_at.is_none() && hid::interfaces() != self.seen {
+            self.search_at = Some(Instant::now() + SETTLE);
+        }
+        if self.search_at.is_some_and(|t| Instant::now() >= t) {
+            self.dev = None;
+            refresh = true;
+        }
+        if refresh {
+            self.refresh(emit);
+        }
+    }
+
+    /// The mouse, ready to talk to. If the connection broke, opens it again once.
+    fn ready(&mut self) -> Result<&mut Device, String> {
+        let alive = match &mut self.dev {
+            Some(d) => match d.check() {
+                Err(e) if e.is_offline() => return Err(format!("Couldn't talk to the mouse: {e}")),
+                r => r.is_ok(),
+            },
+            None => false,
+        };
+        if !alive {
+            self.find().map_err(|e| e.to_string())?;
+        }
+        let d = self.dev.as_mut().ok_or("No mouse is connected.")?;
+        d.check().map_err(|e| format!("Couldn't talk to the mouse: {e}"))?;
+        Ok(d)
     }
 
     fn battery(&mut self, emit: &dyn Fn(Evt)) {
@@ -158,14 +242,14 @@ impl Worker {
             Err(e) if e.is_offline() => emit(Evt::Offline),
             Err(_) => {
                 self.dev = None;
+                self.search_at = Some(Instant::now() + SETTLE);
                 emit(Evt::Offline);
             }
         }
     }
 
     fn save(&mut self, cfg: &Config) -> Result<String, String> {
-        let d = self.dev.as_mut().ok_or("No mouse is connected.")?;
-        d.check().map_err(|e| format!("Couldn't talk to the mouse: {e}"))?;
+        let d = self.ready()?;
         let mut c = cfg.clone();
         let msg = match cfg.storage {
             Storage::Onboard => {
@@ -188,8 +272,7 @@ impl Worker {
     }
 
     fn restore(&mut self) -> Result<String, String> {
-        let d = self.dev.as_mut().ok_or("No mouse is connected.")?;
-        d.check().map_err(|e| format!("Couldn't talk to the mouse: {e}"))?;
+        let d = self.ready()?;
         let path = onboard::list_backups(&Config::backup_dir())
             .into_iter()
             .next()

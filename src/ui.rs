@@ -42,12 +42,14 @@ fn semibold() -> FontFamily {
 }
 
 pub fn run() -> Result<(), String> {
-    if !sys::single_instance("Local\\PlumaUI") {
+    const INSTANCE: &str = "Local\\PlumaUI";
+    if !sys::single_instance(INSTANCE) && !(sys::close_older_window() && sys::single_instance(INSTANCE)) {
         sys::focus_ui_window();
         return Ok(());
     }
+    std::thread::spawn(sys::update_installed);
     let opts = shell::Options {
-        title: sys::UI_TITLE,
+        title: sys::scoped(sys::UI_TITLE),
         size: (440.0, 700.0),
         min_size: (400.0, 480.0),
         icon: Some((sys::icon_rgba(32), 32)),
@@ -70,6 +72,10 @@ struct App {
     rx: Receiver<Evt>,
     snap: Option<Snapshot>,
     missing: Option<String>,
+    /// The dongle has been unresponsive for this many searches in a row.
+    stuck: u32,
+    /// Mouse the current model belongs to.
+    model_of: String,
     busy: Option<&'static str>,
     model: Option<Model>,
     /// What the mouse actually has (to know whether there are unsaved changes).
@@ -99,6 +105,8 @@ impl App {
             rx,
             snap: None,
             missing: None,
+            stuck: 0,
+            model_of: String::new(),
             busy: None,
             model: None,
             baseline: None,
@@ -122,6 +130,7 @@ impl App {
                 Evt::Snapshot(s) => {
                     self.refreshing = false;
                     self.missing = None;
+                    self.stuck = 0;
                     if !s.online {
                         match &mut self.snap {
                             Some(cur) => cur.online = false,
@@ -129,18 +138,19 @@ impl App {
                         }
                         continue;
                     }
-                    if self.reload || self.model.is_none() {
+                    // Same mouse coming back (unplugged for a moment): keep any unsaved edits.
+                    if self.reload || self.model.is_none() || self.model_of != s.name {
                         self.load_model(&s);
+                        self.model_of = s.name.clone();
                         self.reload = false;
                     }
                     self.snap = Some(*s);
                 }
-                Evt::Missing(m) => {
+                Evt::Missing { why, stuck } => {
                     self.refreshing = false;
                     self.snap = None;
-                    self.model = None;
-                    self.baseline = None;
-                    self.missing = Some(m);
+                    self.missing = Some(why);
+                    self.stuck = if stuck { self.stuck + 1 } else { 0 };
                 }
                 Evt::Offline => {
                     if let Some(s) = &mut self.snap {
@@ -289,13 +299,42 @@ impl App {
         ui.vertical_centered(|ui| {
             mouse_glyph(ui, pal::FAINT);
             ui.add_space(18.0);
-            let title = if self.missing.is_none() { "Looking for your mouse…" } else { "Can't find your mouse" };
+            // Once could be a dongle that is still starting.
+            let stuck = self.stuck >= 2;
+            let title = match (&self.missing, stuck) {
+                (None, _) => "Looking for your mouse…",
+                (_, true) => "The dongle isn't responding",
+                _ => "Can't find your mouse",
+            };
             ui.label(RichText::new(title).font(FontId::new(18.0, semibold())).color(pal::TEXT));
             ui.add_space(6.0);
-            if let Some(m) = &self.missing {
-                ui.label(RichText::new(m).color(pal::MUTED));
-                ui.add_space(4.0);
+            let Some(m) = &self.missing else { return };
+            ui.label(RichText::new(m).color(pal::MUTED));
+            ui.add_space(4.0);
+            if !stuck {
                 ui.label(RichText::new("Plug in the receiver or the cable; Pluma detects it automatically.").size(12.5).color(pal::FAINT));
+                return;
+            }
+            ui.label(RichText::new("Restarting it does the same as unplugging it and plugging it back in.").size(12.5).color(pal::FAINT));
+            ui.add_space(14.0);
+            if let Some(b) = self.busy {
+                ui.label(RichText::new(b).color(pal::MUTED));
+                return;
+            }
+            // Focused from the start: with the mouse not working, Enter has to be enough.
+            let r = ui.add(egui::Button::new("Restart dongle").min_size(vec2(170.0, 40.0)));
+            if ui.memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
+            if r.clicked() {
+                self.busy = Some("Restarting the dongle…");
+                let _ = self.tx.send(Cmd::RestartDongle);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Press Enter, then accept the Windows permission prompt.").size(12.0).color(pal::FAINT));
+            if let Some((msg, false, _)) = &self.toast {
+                ui.add_space(8.0);
+                ui.label(RichText::new(msg).size(12.5).color(pal::BAD));
             }
         });
     }
@@ -584,6 +623,14 @@ impl App {
                             }
                         }
                     }
+                    let through_dongle = s.link == Link::Receiver;
+                    let restart = ui
+                        .add_enabled(through_dongle, egui::Button::new("Restart dongle"))
+                        .on_disabled_hover_text("Only when the mouse is connected through the dongle, not the cable.");
+                    if restart.clicked() && self.busy.is_none() {
+                        self.busy = Some("Restarting the dongle…");
+                        let _ = self.tx.send(Cmd::RestartDongle);
+                    }
                     if ui.button("Open data folder").clicked() {
                         sys::open_folder(&Config::dir());
                     }
@@ -680,7 +727,9 @@ impl shell::AppLogic for App {
                     ui.add_space(12.0);
                 });
             });
-        ctx.request_repaint_after(Duration::from_millis(1000));
+        // Only for the timers in tick(): new data from the mouse asks for a repaint on its own.
+        let focused = ctx.input(|i| i.focused);
+        ctx.request_repaint_after(Duration::from_secs(if focused { 1 } else { 4 }));
     }
 }
 
@@ -690,15 +739,15 @@ impl shell::AppLogic for App {
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::empty();
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
-    let load = |names: &[&str]| names.iter().find_map(|f| std::fs::read(format!(r"{windir}\Fonts\{f}")).ok());
+    let load = |names: &[&str]| names.iter().find_map(|f| sys::map_file(&format!(r"{windir}\Fonts\{f}")));
     let mut regular = Vec::new();
     if let Some(b) = load(&["segoeui.ttf", "arial.ttf", "tahoma.ttf"]) {
-        fonts.font_data.insert("ui".into(), egui::FontData::from_owned(b));
+        fonts.font_data.insert("ui".into(), egui::FontData::from_static(b));
         regular.push("ui".to_string());
     }
     let mut sb = regular.clone();
     if let Some(b) = load(&["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"]) {
-        fonts.font_data.insert("ui-sb".into(), egui::FontData::from_owned(b));
+        fonts.font_data.insert("ui-sb".into(), egui::FontData::from_static(b));
         sb.insert(0, "ui-sb".into());
     }
     fonts.families.insert(FontFamily::Proportional, regular.clone());

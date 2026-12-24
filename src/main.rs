@@ -14,6 +14,7 @@
 mod agent;
 mod config;
 mod device;
+mod hid;
 mod hidpp;
 mod icon;
 mod log;

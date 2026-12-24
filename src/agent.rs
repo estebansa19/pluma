@@ -1,23 +1,26 @@
 //! `Pluma --tray`: minimal system tray agent (no graphics engine, a few MB at most).
 //!
 //! - Shows the battery level in the tooltip.
+//! - Follows the dongle and the cable as they're plugged in and out, and logs it.
+//! - Warns when the battery is low or the dongle stops answering.
 //! - When the mouse wakes up (receiver notification, 0x1D4B event, the cursor moves after
 //!   being still for a while, or Windows resumes from sleep) it verifies and reapplies the
 //!   settings: in software mode it sets the DPI again; in onboard mode it makes sure the mouse
 //!   is still using its memory and our profile (in case G HUB or another program changed it).
 
 use crate::config::{Config, Storage};
-use crate::device::{self, feat, Battery, DevEvent, Device, SW_AGENT};
-use crate::hidpp;
+use crate::device::{self, feat, Battery, DevEvent, Device, Link, SW_AGENT};
+use crate::hid::{self, Wake};
+use crate::hidpp::{self, Error};
 use crate::sys;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
+use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, GetSystemMetrics, PostMessageW, PostQuitMessage, RegisterClassW,
@@ -28,8 +31,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_STATUS: u32 = WM_APP + 2;
+const WM_NOTE: u32 = WM_APP + 3;
 const MSG_POWERBROADCAST: u32 = 0x0218;
 const MSG_DEVICECHANGE: u32 = 0x0219;
+const PBT_SUSPEND: usize = 0x0004;
 const PBT_RESUMESUSPEND: usize = 0x0007;
 const PBT_RESUMEAUTOMATIC: usize = 0x0012;
 const DBT_NODES_CHANGED: usize = 0x0007;
@@ -42,12 +47,17 @@ const IDLE_WAKE: Duration = Duration::from_secs(8);
 
 enum Msg {
     Reapply,
+    /// The window is about to restart the dongle.
+    Hold,
+    Suspend,
     Resume,
     Rescan,
     Quit,
 }
 
-static TX: OnceLock<Mutex<Sender<Msg>>> = OnceLock::new();
+static TX: OnceLock<(Mutex<Sender<Msg>>, Wake)> = OnceLock::new();
+/// Text of the next notification.
+static NOTE: Mutex<String> = Mutex::new(String::new());
 static TIP: Mutex<String> = Mutex::new(String::new());
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 thread_local! {
@@ -56,9 +66,10 @@ thread_local! {
 
 fn send(m: Msg) {
     if let Some(tx) = TX.get() {
-        if let Ok(tx) = tx.lock() {
-            let _ = tx.send(m);
+        if let Ok(sender) = tx.0.lock() {
+            let _ = sender.send(m);
         }
+        tx.1.set();
     }
 }
 
@@ -68,10 +79,11 @@ pub fn run() {
     }
     sys::set_dpi_aware();
     let (tx, rx) = mpsc::channel();
-    let _ = TX.set(Mutex::new(tx));
+    let wake = Wake::new();
+    let _ = TX.set((Mutex::new(tx), wake));
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
-        let class = sys::wide(sys::AGENT_CLASS);
+        let class = sys::agent_class();
         let mut wc: WNDCLASSW = std::mem::zeroed();
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = hinst;
@@ -106,7 +118,7 @@ pub fn run() {
         tray(hwnd, NIM_ADD);
 
         let hwnd_val = hwnd as usize;
-        let worker = std::thread::spawn(move || hid_loop(rx, hwnd_val));
+        let worker = std::thread::spawn(move || hid_loop(rx, wake, hwnd_val));
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -131,6 +143,24 @@ unsafe fn tray(hwnd: HWND, action: u32) {
         nid.szTip[i] = c;
     }
     Shell_NotifyIconW(action, &nid);
+}
+
+/// Shows the pending notification. Windows shows it as a regular toast.
+unsafe fn show_note(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    let text = NOTE.lock().map(|t| t.clone()).unwrap_or_default();
+    for (i, c) in "Pluma".encode_utf16().enumerate() {
+        nid.szInfoTitle[i] = c;
+    }
+    for (i, c) in text.encode_utf16().take(255).enumerate() {
+        nid.szInfo[i] = c;
+    }
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 unsafe fn show_menu(hwnd: HWND) {
@@ -167,6 +197,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             tray(hwnd, NIM_MODIFY);
             0
         }
+        sys::WM_AGENT_HOLD => {
+            send(if wp == 1 { Msg::Hold } else { Msg::Rescan });
+            0
+        }
+        WM_NOTE => {
+            show_note(hwnd);
+            0
+        }
         WM_COMMAND => {
             match wp & 0xFFFF {
                 ID_OPEN => {
@@ -183,6 +221,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         MSG_POWERBROADCAST => {
             if wp == PBT_RESUMEAUTOMATIC || wp == PBT_RESUMESUSPEND {
                 send(Msg::Resume);
+            } else if wp == PBT_SUSPEND {
+                send(Msg::Suspend);
             }
             1
         }
@@ -226,8 +266,17 @@ fn set_status(hwnd: usize, text: String) {
     }
 }
 
-fn status_text(d: Option<&Device>, battery: Option<&Battery>) -> String {
-    let Some(d) = d else { return "Pluma · mouse not found".into() };
+fn notify(hwnd: usize, text: String) {
+    crate::log::write(&format!("notification: {text}"));
+    if let Ok(mut n) = NOTE.lock() {
+        *n = text;
+    }
+    unsafe {
+        PostMessageW(hwnd as HWND, WM_NOTE, 0, 0);
+    }
+}
+
+fn status_text(d: &Device, battery: Option<&Battery>) -> String {
     let name = if d.name.is_empty() { "Mouse" } else { d.name.as_str() };
     let mut s = format!("Pluma · {name}");
     if !d.online {
@@ -239,6 +288,24 @@ fn status_text(d: Option<&Device>, battery: Option<&Battery>) -> String {
         }
     }
     s
+}
+
+/// Warns once when the battery gets low; warns again only after charging it.
+#[derive(Default)]
+struct LowBattery {
+    warned: bool,
+}
+
+impl LowBattery {
+    fn should_warn(&mut self, b: &Battery) -> bool {
+        if b.charging || b.full || b.percent > 20 {
+            self.warned = false;
+        }
+        let low = !b.charging && !b.full && b.percent <= 15;
+        let warn = low && !self.warned;
+        self.warned |= low;
+        warn
+    }
 }
 
 struct CursorWatch {
@@ -254,7 +321,7 @@ impl CursorWatch {
 
     /// true when the cursor moves after being still for ≥ IDLE_WAKE.
     fn woke(&mut self) -> bool {
-        if self.checked_at.elapsed() < Duration::from_millis(250) {
+        if self.checked_at.elapsed() < Duration::from_millis(500) {
             return false;
         }
         self.checked_at = Instant::now();
@@ -318,124 +385,185 @@ fn reconcile(d: &mut Device) -> hidpp::Result<()> {
     Ok(())
 }
 
-fn hid_loop(rx: Receiver<Msg>, hwnd: usize) {
-    let mut api = match hidapi::HidApi::new() {
-        Ok(a) => a,
-        Err(e) => {
-            set_status(hwnd, format!("Pluma · HID error: {e}"));
-            while !matches!(rx.recv(), Ok(Msg::Quit) | Err(_)) {}
-            return;
-        }
-    };
+/// After a device change, how long to wait for things to settle: the dongle shows up in several
+/// pieces, one after another.
+const SETTLE: Duration = Duration::from_millis(700);
+
+fn hid_loop(rx: Receiver<Msg>, wake: Wake, hwnd: usize) {
     let mut dev: Option<Device> = None;
+    // Interfaces present when `dev` was found, to know when to look again.
+    let mut seen: Vec<String> = Vec::new();
     let mut battery: Option<Battery> = None;
-    let mut next_scan = Instant::now();
-    let mut verify_at: Option<Instant> = None;
+    let mut low = LowBattery::default();
+    let mut stuck = 0u32;
+    let mut last_error = String::new();
     let mut verify_tries = 0u32;
-    let mut next_battery = Instant::now();
     let mut cursor = CursorWatch::new();
+    let start = Instant::now();
+    let mut scan_at: Option<Instant> = Some(start);
+    let mut verify_at: Option<Instant> = None;
+    let mut battery_at: Option<Instant> = None;
     // After each burst of work, give back the memory that is no longer used.
-    let mut trim_at: Option<Instant> = Some(Instant::now() + Duration::from_secs(3));
+    let mut trim_at: Option<Instant> = None;
+    let due = |t: Option<Instant>| t.is_some_and(|t| Instant::now() >= t);
+    let after = |ms: u64| Some(Instant::now() + Duration::from_millis(ms));
 
     loop {
-        if trim_at.is_some_and(|t| Instant::now() >= t) && verify_at.is_none() {
-            sys::trim_memory();
-            trim_at = None;
-        }
-        let now = Instant::now();
-        let msg = if dev.is_some() {
-            rx.try_recv().ok()
-        } else {
-            match rx.recv_timeout(Duration::from_millis(1000)) {
-                Ok(m) => Some(m),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-        };
-        match msg {
-            Some(Msg::Quit) => return,
-            Some(Msg::Reapply) => {
-                verify_at = Some(now);
-                verify_tries = 0;
-            }
-            Some(Msg::Resume) => {
-                // After Windows resumes, handles may be stale: reopen everything.
-                dev = None;
-                next_scan = now + Duration::from_secs(2);
-            }
-            Some(Msg::Rescan) => {
-                if dev.is_none() {
-                    next_scan = now;
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                Msg::Quit => return,
+                Msg::Reapply => {
+                    verify_at = after(0);
+                    verify_tries = 0;
                 }
+                // Let go of the dongle while Windows sleeps: handles would be stale afterwards,
+                // and could get in the way of restarting it.
+                Msg::Suspend => {
+                    dev = None;
+                    scan_at = None;
+                }
+                Msg::Resume => {
+                    dev = None;
+                    scan_at = after(2000);
+                }
+                Msg::Hold => {
+                    dev = None;
+                    // In case the window never tells us to continue.
+                    scan_at = after(60_000);
+                }
+                Msg::Rescan => scan_at = Some(Instant::now() + SETTLE),
             }
-            None => {}
         }
 
-        if dev.is_none() {
-            if Instant::now() >= next_scan {
-                let _ = api.refresh_devices();
-                match device::discover(&api, SW_AGENT) {
+        if due(scan_at) {
+            scan_at = None;
+            let paths = hid::interfaces();
+            if dev.is_none() || paths != seen {
+                // Close the old handles before opening anything.
+                dev = None;
+                match device::discover(&paths, SW_AGENT) {
                     Ok(mut d) => {
                         d.enable_receiver_notifications();
-                        verify_at = Some(Instant::now());
+                        let how = if d.link == Link::Wired { "cable" } else { "dongle" };
+                        let state = if d.online { "" } else { " (asleep)" };
+                        crate::log::write(&format!("connected: {} through the {how}{state}", d.name));
+                        stuck = 0;
+                        last_error.clear();
+                        verify_at = after(0);
                         verify_tries = 0;
-                        next_battery = Instant::now();
+                        battery_at = after(0);
                         dev = Some(d);
                     }
-                    Err(_) => next_scan = Instant::now() + Duration::from_secs(5),
+                    Err(e) => {
+                        let text = e.to_string();
+                        if text != last_error {
+                            crate::log::write(&format!("no mouse: {text}"));
+                            last_error = text;
+                        }
+                        battery = None;
+                        stuck = if matches!(e, Error::DongleStuck(_)) { stuck + 1 } else { 0 };
+                        // Once could be a dongle that is still starting.
+                        if stuck == 3 {
+                            notify(hwnd, "The dongle stopped responding. Open Pluma to restart it.".into());
+                        }
+                        let what = if stuck >= 3 { "the dongle isn't responding" } else { "mouse not found" };
+                        set_status(hwnd, format!("Pluma · {what}"));
+                        // With nothing plugged in there's nothing to retry: Windows will tell us.
+                        if !paths.is_empty() {
+                            scan_at = after(if stuck < 3 { 2000 } else { 15_000 });
+                        }
+                    }
                 }
-                set_status(hwnd, status_text(dev.as_ref(), battery.as_ref()));
-                trim_at = Some(Instant::now() + Duration::from_secs(3));
+                seen = paths;
+                trim_at = after(3000);
             }
+        }
+
+        if due(verify_at) {
+            verify_at = None;
+            trim_at = after(3000);
+            match dev.as_mut().map(reconcile) {
+                Some(Err(e)) if e.is_offline() && verify_tries < 10 => {
+                    verify_tries += 1;
+                    verify_at = after(1000);
+                }
+                // The connection itself is broken: open it again.
+                Some(Err(Error::Hid(e))) => {
+                    crate::log::write(&format!("connection lost: {e}"));
+                    dev = None;
+                    scan_at = Some(Instant::now() + SETTLE);
+                }
+                _ => {}
+            }
+        }
+
+        if due(battery_at) {
+            battery_at = after(600_000);
+            trim_at = after(3000);
+            if let Some(b) = dev.as_mut().filter(|d| d.online).and_then(|d| d.battery().ok()) {
+                battery = Some(b);
+            }
+        }
+
+        if let Some(b) = battery.as_ref().filter(|b| low.should_warn(b)) {
+            notify(hwnd, format!("Mouse battery at {}%. Charge it soon: a low battery can cut the connection.", b.percent));
+        }
+        if let Some(d) = &dev {
+            set_status(hwnd, status_text(d, battery.as_ref()));
+        }
+        if due(trim_at) && verify_at.is_none() {
+            trim_at = None;
+            sys::trim_memory();
+        }
+
+        // Sleep until something happens. The cursor is only watched as a backup for dongles that
+        // don't report when the mouse wakes up.
+        let watch_cursor = dev.as_ref().is_some_and(|d| d.link == Link::Receiver);
+        let next = [scan_at, verify_at, battery_at, trim_at].into_iter().flatten().min();
+        let mut timeout = next.map(|t| t.saturating_duration_since(Instant::now()));
+        if watch_cursor {
+            let second = Duration::from_secs(1);
+            timeout = Some(timeout.map_or(second, |t| t.min(second)));
+        }
+        let Some(d) = dev.as_mut() else {
+            wake.wait(timeout);
             continue;
-        }
-        let d = dev.as_mut().expect("dev");
-
-        match d.poll_event(400) {
-            Ok(Some(DevEvent::Link(true))) | Ok(Some(DevEvent::Reconfigure)) => {
-                verify_at = Some(Instant::now() + Duration::from_millis(300));
+        };
+        match d.poll_event(timeout, Some(wake)) {
+            Ok(Some(DevEvent::Link(true) | DevEvent::Reconfigure)) => {
+                verify_at = after(300);
                 verify_tries = 0;
-                next_battery = Instant::now() + Duration::from_secs(2);
+                battery_at = after(2000);
             }
-            Ok(Some(DevEvent::Link(false))) => {}
             Ok(Some(DevEvent::Battery(b))) => battery = Some(b),
-            Ok(None) => {}
-            Err(_) => {
+            Ok(_) => {}
+            Err(e) => {
+                crate::log::write(&format!("disconnected: {e}"));
                 dev = None;
-                next_scan = Instant::now() + Duration::from_secs(1);
-                set_status(hwnd, status_text(None, None));
-                continue;
+                battery = None;
+                scan_at = Some(Instant::now() + SETTLE);
+                set_status(hwnd, "Pluma · mouse not found".into());
             }
         }
-
-        if cursor.woke() && verify_at.is_none() {
-            verify_at = Some(Instant::now() + Duration::from_millis(300));
+        if watch_cursor && cursor.woke() && verify_at.is_none() {
+            verify_at = after(300);
             verify_tries = 0;
         }
+    }
+}
 
-        if let Some(t) = verify_at {
-            if Instant::now() >= t {
-                match reconcile(d) {
-                    Ok(()) => verify_at = None,
-                    Err(e) if e.is_offline() && verify_tries < 10 => {
-                        verify_tries += 1;
-                        verify_at = Some(Instant::now() + Duration::from_secs(1));
-                    }
-                    Err(_) => verify_at = None,
-                }
-                trim_at = Some(Instant::now() + Duration::from_secs(3));
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        if Instant::now() >= next_battery {
-            next_battery = Instant::now() + Duration::from_secs(600);
-            if d.online {
-                if let Ok(b) = d.battery() {
-                    battery = Some(b);
-                }
-            }
-            trim_at = Some(Instant::now() + Duration::from_secs(3));
-        }
-        set_status(hwnd, status_text(Some(d), battery.as_ref()));
+    #[test]
+    fn low_battery_warns_once_per_discharge() {
+        let at = |percent, charging| Battery { percent, charging, full: false };
+        let mut low = LowBattery::default();
+        assert!(!low.should_warn(&at(40, false)));
+        assert!(low.should_warn(&at(15, false)));
+        assert!(!low.should_warn(&at(14, false)));
+        assert!(!low.should_warn(&at(14, true)));
+        assert!(low.should_warn(&at(13, false)));
     }
 }

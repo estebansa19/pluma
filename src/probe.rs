@@ -2,7 +2,7 @@
 //! the active profile (it never writes the mouse memory).
 
 use crate::device::{self, feat, SW_PROBE};
-use crate::hidpp::{self, VID_LOGITECH};
+use crate::{hid, hidpp};
 use crate::onboard;
 use std::fmt::Write;
 
@@ -52,8 +52,7 @@ fn crc_variants(d: &[u8]) -> String {
 }
 
 fn dump_inner(s: &mut String) -> Result<(), Box<dyn std::error::Error>> {
-    let api = hidapi::HidApi::new()?;
-    let mut d = device::discover(&api, SW_PROBE)?;
+    let mut d = device::discover(&hid::interfaces(), SW_PROBE)?;
     if !d.online {
         writeln!(s, "mouse asleep")?;
         return Ok(());
@@ -82,8 +81,7 @@ fn dump_inner(s: &mut String) -> Result<(), Box<dyn std::error::Error>> {
 /// `Pluma --status`: one line with the mouse state (read-only).
 pub fn status() {
     let run = || -> Result<String, Box<dyn std::error::Error>> {
-        let api = hidapi::HidApi::new()?;
-        let mut d = device::discover(&api, SW_PROBE)?;
+        let mut d = device::discover(&hid::interfaces(), SW_PROBE)?;
         if !d.online {
             return Ok("asleep".into());
         }
@@ -109,8 +107,7 @@ pub fn select(arg: Option<&str>) {
         return;
     };
     let run = || -> Result<String, Box<dyn std::error::Error>> {
-        let api = hidapi::HidApi::new()?;
-        let mut d = device::discover(&api, SW_PROBE)?;
+        let mut d = device::discover(&hid::interfaces(), SW_PROBE)?;
         d.check()?;
         let before = d.current_profile()?;
         let mode = d.onboard_mode()?;
@@ -133,28 +130,26 @@ fn hex(b: &[u8]) -> String {
 
 fn report(s: &mut String) -> Result<(), Box<dyn std::error::Error>> {
     writeln!(s, "== Pluma: diagnostics (read-only) ==")?;
-    let api = hidapi::HidApi::new()?;
 
     writeln!(s, "\n-- Logitech HID collections --")?;
-    for d in api.device_list().filter(|d| d.vendor_id() == VID_LOGITECH) {
-        writeln!(
-            s,
-            "  PID {:04X} if {:>2} usage {:04X}:{:04X} '{}'",
-            d.product_id(),
-            d.interface_number(),
-            d.usage_page(),
-            d.usage(),
-            d.product_string().unwrap_or(""),
-        )?;
+    let paths = hid::interfaces();
+    for p in &paths {
+        match hid::caps(p) {
+            Some(c) => writeln!(s, "  usage {:04X}:{:04X}  {p}", c.usage_page, c.usage)?,
+            None => writeln!(s, "  can't be opened  {p}")?,
+        }
+    }
+    if let Some(id) = paths.iter().find_map(|p| hid::usb_device_of(p)) {
+        writeln!(s, "  USB device: {id}")?;
     }
 
     writeln!(s, "\n-- HID++ candidates --")?;
-    for c in hidpp::candidates(&api) {
-        writeln!(s, "  PID {:04X} if {} '{}' short={}", c.product_id, c.interface, c.product, c.short_path.is_some())?;
+    for c in hidpp::candidates(&paths) {
+        writeln!(s, "  {}  short={}", c.long_path, c.short_path.is_some())?;
     }
 
     writeln!(s, "\n-- Discovery --")?;
-    let mut d = match device::discover(&api, SW_PROBE) {
+    let mut d = match device::discover(&hid::interfaces(), SW_PROBE) {
         Ok(d) => d,
         Err(e) => {
             writeln!(s, "  {e}")?;

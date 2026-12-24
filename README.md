@@ -13,7 +13,7 @@ mouse's own memory**, so they always work, even with no app running.
 |  | G HUB | Pluma |
 |---|---|---|
 | RAM in the background | ~270 MB (4 processes) | 0.4 MB (optional) |
-| RAM with the window open | — | ~11 MB |
+| RAM with the window open | — | ~6 MB |
 | Disk space | ~2 GB | 1.6 MB (a single `.exe`) |
 | Settings without the app running | No (software mode) | Yes (mouse memory) |
 
@@ -25,6 +25,9 @@ mouse's own memory**, so they always work, even with no app running.
   restore button.
 - **Background agent (optional)**: tray icon with the battery level. If the mouse falls back to
   its factory profile, Pluma fixes it.
+- **Follows the dongle**: reconnects on its own when you unplug it or switch to the cable. If the
+  dongle stops responding, Pluma tells you and can restart it without unplugging it.
+- **Low battery warning**, with the background agent running.
 - **Detects G HUB** and offers to close it, since both fight over control of the mouse.
 
 ## Usage

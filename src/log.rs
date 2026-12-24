@@ -2,7 +2,8 @@
 
 use crate::config::Config;
 use std::io::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Foundation::SYSTEMTIME;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 const MAX: u64 = 64 * 1024;
 
@@ -17,10 +18,14 @@ pub fn write(msg: &str) {
             let _ = std::fs::write(&path, &keep[start..]);
         }
     }
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+    let mut now = unsafe { std::mem::zeroed::<SYSTEMTIME>() };
+    unsafe { GetLocalTime(&mut now) };
     let who = if std::env::args().any(|a| a == "--tray") { "agent" } else { "window" };
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{h:02}:{m:02}:{s:02} UTC [{who}] {msg}");
+        let _ = writeln!(
+            f,
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} [{who}] {msg}",
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+        );
     }
 }

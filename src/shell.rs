@@ -26,7 +26,7 @@ pub trait AppLogic {
 }
 
 pub struct Options {
-    pub title: &'static str,
+    pub title: String,
     pub size: (f64, f64),
     pub min_size: (f64, f64),
     pub icon: Option<(Vec<u8>, u32)>,
@@ -125,7 +125,7 @@ impl<A: AppLogic> ApplicationHandler<Wake> for Shell<A> {
             return;
         }
         let mut attrs = Window::default_attributes()
-            .with_title(self.opts.title)
+            .with_title(self.opts.title.as_str())
             .with_inner_size(LogicalSize::new(self.opts.size.0, self.opts.size.1))
             .with_min_inner_size(LogicalSize::new(self.opts.min_size.0, self.opts.min_size.1))
             .with_theme(Some(winit::window::Theme::Dark))

@@ -1,9 +1,9 @@
 //! High-level Logitech mouse: discovery, HID++ 2.0 features, DPI, report rate, battery and
 //! onboard memory.
 
+use crate::hid::{self, Wake};
 use crate::hidpp::{self, Error, Result, Transport, INDEX_DIRECT};
 use crate::onboard::{self, Backup, DirEntry, ProfileCore};
-use hidapi::HidApi;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
@@ -303,6 +303,8 @@ pub enum DevEvent {
     /// 0x1D4B event: the mouse reconnected and asks the software to reconfigure it.
     Reconfigure,
     Battery(Battery),
+    /// Something that doesn't concern us (like an answer meant for another program).
+    Other,
 }
 
 pub struct Device {
@@ -472,10 +474,10 @@ impl Device {
     }
 
     /// Waits for a receiver notification or a mouse event.
-    pub fn poll_event(&mut self, timeout_ms: i32) -> Result<Option<DevEvent>> {
-        let Some(r) = self.t.next_report(timeout_ms)? else { return Ok(None) };
+    pub fn poll_event(&mut self, timeout: Option<Duration>, wake: Option<Wake>) -> Result<Option<DevEvent>> {
+        let Some(r) = self.t.next_report(timeout, wake)? else { return Ok(None) };
         if r.len() < 7 {
-            return Ok(None);
+            return Ok(Some(DevEvent::Other));
         }
         match r[0] {
             hidpp::REPORT_SHORT if r[2] == 0x41 && self.link == Link::Receiver => {
@@ -517,7 +519,7 @@ impl Device {
             }
             _ => {}
         }
-        Ok(None)
+        Ok(Some(DevEvent::Other))
     }
 
     // ---------- battery ----------
@@ -1084,63 +1086,216 @@ impl Device {
     }
 }
 
-/// Finds the mouse: first connected by cable, then in every slot of every receiver.
-pub fn discover(api: &HidApi, sw: u8) -> Result<Device> {
-    let cands = hidpp::candidates(api);
-    if cands.is_empty() {
+/// What talking to one HID++ interface told us.
+enum Found {
+    /// A mouse that answers.
+    Awake(Device),
+    /// A receiver with a paired mouse that can't be reached right now.
+    Asleep(Device),
+    /// Nothing answers, not even the receiver itself.
+    Stuck,
+    /// It works, but there's no mouse behind it.
+    NoMouse,
+}
+
+/// Finds the mouse among the given Logitech interfaces (see `hid::interfaces`). A mouse that
+/// answers wins over a sleeping one: with the cable plugged in, the dongle only sees it asleep.
+pub fn discover(paths: &[String], sw: u8) -> Result<Device> {
+    if paths.is_empty() {
         return Err(Error::Invalid("No Logitech receiver or mouse is connected.".into()));
     }
-    let mut sleeping: Option<Device> = None;
+    let cands = hidpp::candidates(paths);
+    if cands.is_empty() {
+        return Err(Error::DongleStuck("Windows couldn't start the part of the dongle Pluma talks to."));
+    }
+    let mut asleep: Option<Device> = None;
+    let mut stuck = false;
     let mut last_err: Option<Error> = None;
     for c in &cands {
-        let t = match Transport::open(api, c) {
-            Ok(t) => t,
-            Err(e) => {
-                last_err = Some(e);
-                continue;
+        match Transport::open(c).and_then(|t| identify(t, sw)) {
+            Ok(Found::Awake(d)) => return Ok(d),
+            Ok(Found::Asleep(d)) => {
+                asleep.get_or_insert(d);
             }
-        };
-        let mut d = Device::new(t, INDEX_DIRECT, Link::Wired, sw);
-        if let Ok((maj, _)) = d.ping() {
-            if maj >= 2 && d.init().is_ok() && d.is_mouse() {
-                return Ok(d);
-            }
-        }
-        d.link = Link::Receiver;
-        let mut asleep_at: Option<u8> = None;
-        for idx in 1..=6u8 {
-            d.index = idx;
-            d.features.clear();
-            match d.ping() {
-                Ok((maj, _)) if maj >= 2 => {
-                    if d.init().is_ok() && d.is_mouse() {
-                        return Ok(d);
-                    }
-                }
-                Err(e) if e.is_offline() && asleep_at.is_none() => asleep_at = Some(idx),
-                Err(e) => last_err = Some(e),
-                _ => {}
-            }
-        }
-        if let (Some(idx), None) = (asleep_at, &sleeping) {
-            d.index = idx;
-            d.online = false;
-            d.features.clear();
-            d.name.clear();
-            sleeping = Some(d);
+            Ok(Found::Stuck) => stuck = true,
+            Ok(Found::NoMouse) => {}
+            Err(e) => last_err = Some(e),
         }
     }
-    if let Some(d) = sleeping {
+    if let Some(d) = asleep {
         return Ok(d);
     }
-    Err(last_err
-        .map(|e| Error::Invalid(format!("No compatible Logitech mouse found ({e}).")))
-        .unwrap_or_else(|| Error::Invalid("No compatible Logitech mouse found.".into())))
+    if stuck {
+        return Err(Error::DongleStuck("The dongle is plugged in but it doesn't answer."));
+    }
+    Err(last_err.unwrap_or_else(|| Error::Invalid("No compatible Logitech mouse found.".into())))
+}
+
+fn identify(t: Transport, sw: u8) -> Result<Found> {
+    let mut d = Device::new(t, INDEX_DIRECT, Link::Wired, sw);
+    match d.ping() {
+        Ok((maj, _)) if maj >= 2 => {
+            d.init()?;
+            return Ok(if d.is_mouse() { Found::Awake(d) } else { Found::NoMouse });
+        }
+        Err(e @ Error::Hid(_)) => return Err(e),
+        // Receivers reject this ping, but they do it right away. Silence means trouble, unless
+        // they still answer a register read.
+        Err(Error::Timeout) if d.t.has_short() => {
+            d.link = Link::Receiver;
+            if d.receiver_notification_flags() == Err(Error::Timeout) {
+                return Ok(Found::Stuck);
+            }
+        }
+        _ => {}
+    }
+    d.link = Link::Receiver;
+    let mut asleep_at: Option<u8> = None;
+    for idx in 1..=6u8 {
+        d.index = idx;
+        d.features.clear();
+        match d.ping() {
+            Ok((maj, _)) if maj >= 2 && d.init().is_ok() && d.is_mouse() => return Ok(Found::Awake(d)),
+            Err(e @ Error::Hid(_)) => return Err(e),
+            Err(e) if e.is_offline() && asleep_at.is_none() => asleep_at = Some(idx),
+            _ => {}
+        }
+    }
+    let Some(idx) = asleep_at else { return Ok(Found::NoMouse) };
+    d.index = idx;
+    d.online = false;
+    d.features.clear();
+    d.name.clear();
+    Ok(Found::Asleep(d))
+}
+
+/// Restarts the dongle, like unplugging it and plugging it back in. Windows asks for
+/// administrator permission. Every handle to the dongle must be closed first.
+pub fn restart_dongle() -> std::result::Result<(), String> {
+    let paths = hid::interfaces();
+    // A mouse on the cable answers directly: that one isn't the dongle.
+    let on_cable = |c: &hidpp::Candidate| {
+        Transport::open(c).is_ok_and(|t| Device::new(t, INDEX_DIRECT, Link::Wired, SW_UI).ping().is_ok())
+    };
+    let cands = hidpp::candidates(&paths);
+    let path = match cands.iter().find(|c| !on_cable(c)) {
+        Some(c) => Some(&c.long_path),
+        None if cands.is_empty() => paths.first(),
+        None => None,
+    };
+    let id = path.and_then(|p| hid::usb_device_of(p)).ok_or("No Logitech dongle is plugged in.")?;
+    crate::sys::restart_usb_device(&id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    /// A simulated dongle with a mouse paired in slot 1.
+    struct Dongle {
+        plugged: bool,
+        /// Whether the receiver itself answers.
+        alive: bool,
+        mouse_awake: bool,
+        queue: VecDeque<Vec<u8>>,
+    }
+
+    #[derive(Clone)]
+    struct FakeIo(Rc<RefCell<Dongle>>);
+
+    impl FakeIo {
+        fn new(alive: bool, mouse_awake: bool) -> FakeIo {
+            FakeIo(Rc::new(RefCell::new(Dongle { plugged: true, alive, mouse_awake, queue: VecDeque::new() })))
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::new(Box::new(self.clone()))
+        }
+    }
+
+    impl hidpp::Io for FakeIo {
+        fn write(&mut self, r: &[u8]) -> std::result::Result<(), String> {
+            let mut d = self.0.borrow_mut();
+            if !d.plugged {
+                return Err("device not connected".into());
+            }
+            if !d.alive {
+                return Ok(());
+            }
+            let error = |code| vec![0x10, r[1], 0x8F, r[2], r[3], code, 0];
+            let answer = match (r[0], r[1]) {
+                (0x10, INDEX_DIRECT) => vec![0x10, r[1], r[2], r[3], 0, 1, 0],
+                (_, INDEX_DIRECT) => error(0x01),
+                (_, 1) if !d.mouse_awake => error(0x09),
+                (_, 1) => {
+                    let mut p = [0u8; 16];
+                    match (r[2], r[3] >> 4) {
+                        (0, 0) => p[0] = if r[4..6] == feat::DEVICE_NAME.to_be_bytes() { 3 } else { 0 },
+                        (0, 1) => p[..2].copy_from_slice(&[4, 2]),
+                        (3, 0) => p[0] = 7,
+                        (3, 1) => p[..7].copy_from_slice(b"PRO X 2"),
+                        (3, 2) => p[0] = 3,
+                        other => panic!("unexpected request {other:?}"),
+                    }
+                    [&[0x11, 1, r[2], r[3]][..], &p].concat()
+                }
+                _ => error(0x08),
+            };
+            d.queue.push_back(answer);
+            Ok(())
+        }
+
+        fn read(&mut self, timeout: Option<Duration>, _: Option<Wake>) -> std::result::Result<Option<Vec<u8>>, String> {
+            let mut d = self.0.borrow_mut();
+            if !d.plugged {
+                return Err("device not connected".into());
+            }
+            if d.queue.is_empty() {
+                std::thread::sleep(timeout.expect("this would wait forever"));
+            }
+            Ok(d.queue.pop_front())
+        }
+
+        fn has_short(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn finds_an_awake_mouse_behind_the_dongle() {
+        let Ok(Found::Awake(d)) = identify(FakeIo::new(true, true).transport(), SW_UI) else { panic!() };
+        assert_eq!((d.name.as_str(), d.index, d.link, d.online), ("PRO X 2", 1, Link::Receiver, true));
+    }
+
+    #[test]
+    fn a_sleeping_mouse_comes_back_when_the_dongle_says_so() {
+        let io = FakeIo::new(true, false);
+        let Ok(Found::Asleep(mut d)) = identify(io.transport(), SW_UI) else { panic!() };
+        assert!(!d.online && d.check().is_err_and(|e| e.is_offline()));
+        io.0.borrow_mut().mouse_awake = true;
+        io.0.borrow_mut().queue.push_back(vec![0x10, 1, 0x41, 0x00, 0, 0, 0]);
+        assert!(matches!(d.poll_event(Some(Duration::ZERO), None), Ok(Some(DevEvent::Link(true)))));
+        d.check().unwrap();
+        assert_eq!((d.name.as_str(), d.online), ("PRO X 2", true));
+    }
+
+    #[test]
+    fn a_silent_dongle_is_stuck_not_asleep() {
+        assert!(matches!(identify(FakeIo::new(false, false).transport(), SW_UI), Ok(Found::Stuck)));
+    }
+
+    #[test]
+    fn unplugging_is_an_error_not_a_sleeping_mouse() {
+        let io = FakeIo::new(true, true);
+        let Ok(Found::Awake(mut d)) = identify(io.transport(), SW_UI) else { panic!() };
+        io.0.borrow_mut().plugged = false;
+        assert!(matches!(d.poll_event(Some(Duration::ZERO), None), Err(Error::Hid(_))));
+        assert!(matches!(d.check(), Err(Error::Hid(_))));
+        assert!(matches!(identify(io.transport(), SW_UI), Err(Error::Hid(_))));
+    }
 
     #[test]
     fn dpi_list_with_range() {

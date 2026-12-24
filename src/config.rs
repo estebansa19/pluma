@@ -44,7 +44,7 @@ impl Default for Config {
 
 impl Config {
     pub fn dir() -> PathBuf {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("Pluma")
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(crate::sys::scoped("Pluma"))
     }
 
     pub fn path() -> PathBuf {

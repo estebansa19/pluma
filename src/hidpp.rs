@@ -1,17 +1,15 @@
-//! HID++ (1.0 and 2.0) transport and messaging over hidapi.
+//! HID++ (1.0 and 2.0) transport and messaging.
 //!
 //! On Windows every HID top-level collection shows up as a separate device: short reports
 //! (0x10, 7 bytes) travel over the FF00:0001 collection and long reports (0x11, 20 bytes)
 //! over FF00:0002. Every HID++ 2.0 request is sent as a long report; the short collection is
 //! used for receiver registers (HID++ 1.0), their errors and notifications.
 
-use hidapi::{HidApi, HidDevice};
+use crate::hid::{self, Pipe, Wake};
 use std::collections::VecDeque;
-use std::ffi::CString;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-pub const VID_LOGITECH: u16 = 0x046D;
 const USAGE_PAGE_HIDPP: u16 = 0xFF00;
 const USAGE_SHORT: u16 = 0x0001;
 const USAGE_LONG: u16 = 0x0002;
@@ -35,6 +33,8 @@ pub enum Error {
     Hidpp20(u8),
     Unsupported(&'static str),
     Invalid(String),
+    /// The dongle is plugged in but can't be used until it's restarted.
+    DongleStuck(&'static str),
 }
 
 impl Error {
@@ -53,6 +53,7 @@ impl fmt::Display for Error {
             Error::Hidpp20(c) => write!(f, "{} (HID++ 2.0, code 0x{c:02X})", hidpp20_msg(*c)),
             Error::Unsupported(what) => write!(f, "this mouse does not support: {what}"),
             Error::Invalid(m) => write!(f, "{m}"),
+            Error::DongleStuck(m) => write!(f, "{m}"),
         }
     }
 }
@@ -93,58 +94,42 @@ fn hidpp20_msg(c: u8) -> &'static str {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn hid_err(e: hidapi::HidError) -> Error {
-    Error::Hid(e.to_string())
-}
-
 /// A pair of HID++ collections (long + optional short) belonging to the same receiver or mouse.
 #[derive(Debug, Clone)]
 pub struct Candidate {
-    pub product_id: u16,
-    pub product: String,
-    pub interface: i32,
-    pub long_path: CString,
-    pub short_path: Option<CString>,
+    pub long_path: String,
+    pub short_path: Option<String>,
 }
 
 /// Key used to pair the COL01/COL02 collections of the same interface:
 /// `\\?\hid#vid_046d&pid_c54d&mi_02&col02#a&1eb22274&0&0001#{guid}` → `vid_046d&pid_c54d&mi_02#a&1eb22274&0`
-fn collection_key(path: &[u8]) -> String {
-    let s = String::from_utf8_lossy(path).to_ascii_lowercase();
-    let parts: Vec<&str> = s.split('#').collect();
+fn collection_key(path: &str) -> String {
+    let parts: Vec<&str> = path.split('#').collect();
     if parts.len() < 3 {
-        return s;
+        return path.to_string();
     }
     let ids: Vec<&str> = parts[1].split('&').filter(|p| !p.starts_with("col")).collect();
-    let inst = match parts[2].rfind('&') {
-        Some(i) => &parts[2][..i],
-        None => parts[2],
-    };
+    let inst = parts[2].rfind('&').map_or(parts[2], |i| &parts[2][..i]);
     format!("{}#{}", ids.join("&"), inst)
 }
 
-pub fn candidates(api: &HidApi) -> Vec<Candidate> {
+/// HID++ collections among the given interface paths.
+pub fn candidates(paths: &[String]) -> Vec<Candidate> {
     let mut longs = Vec::new();
     let mut shorts = Vec::new();
-    for d in api.device_list() {
-        if d.vendor_id() != VID_LOGITECH || d.usage_page() != USAGE_PAGE_HIDPP {
-            continue;
-        }
-        let key = collection_key(d.path().to_bytes());
-        match d.usage() {
-            USAGE_LONG => longs.push((key, d)),
-            USAGE_SHORT => shorts.push((key, d)),
+    for p in paths {
+        match hid::caps(p) {
+            Some(c) if c.usage_page == USAGE_PAGE_HIDPP && c.usage == USAGE_LONG => longs.push(p),
+            Some(c) if c.usage_page == USAGE_PAGE_HIDPP && c.usage == USAGE_SHORT => shorts.push(p),
             _ => {}
         }
     }
     longs
         .into_iter()
-        .map(|(key, l)| Candidate {
-            product_id: l.product_id(),
-            product: l.product_string().unwrap_or_default().to_string(),
-            interface: l.interface_number(),
-            long_path: l.path().to_owned(),
-            short_path: shorts.iter().find(|(k, _)| *k == key).map(|(_, s)| s.path().to_owned()),
+        .map(|l| {
+            let key = collection_key(l);
+            let short = shorts.iter().find(|s| collection_key(s) == key);
+            Candidate { long_path: l.clone(), short_path: short.map(|s| s.to_string()) }
         })
         .collect()
 }
@@ -159,35 +144,59 @@ fn is_notification(r: &[u8]) -> bool {
     }
 }
 
+/// Raw report I/O. A trait so tests can simulate a dongle.
+pub trait Io {
+    fn write(&mut self, report: &[u8]) -> std::result::Result<(), String>;
+    /// `None` = nothing arrived before the timeout, or `wake` was signaled.
+    fn read(&mut self, timeout: Option<Duration>, wake: Option<Wake>) -> std::result::Result<Option<Vec<u8>>, String>;
+    fn has_short(&self) -> bool;
+}
+
+struct Pipes {
+    long: Pipe,
+    short: Option<Pipe>,
+}
+
+impl Io for Pipes {
+    fn write(&mut self, report: &[u8]) -> std::result::Result<(), String> {
+        match (report[0], &mut self.short) {
+            (REPORT_SHORT, Some(s)) => s.write(report),
+            _ => self.long.write(report),
+        }
+    }
+
+    fn read(&mut self, timeout: Option<Duration>, wake: Option<Wake>) -> std::result::Result<Option<Vec<u8>>, String> {
+        match &mut self.short {
+            Some(s) => hid::read_any(&mut [s, &mut self.long], timeout, wake),
+            None => hid::read_any(&mut [&mut self.long], timeout, wake),
+        }
+    }
+
+    fn has_short(&self) -> bool {
+        self.short.is_some()
+    }
+}
+
 pub struct Transport {
-    long: HidDevice,
-    short: Option<HidDevice>,
-    #[allow(dead_code)]
-    pub info: Candidate,
+    io: Box<dyn Io>,
     pending: VecDeque<Vec<u8>>,
 }
 
 impl Transport {
-    pub fn open(api: &HidApi, c: &Candidate) -> Result<Transport> {
-        let long = api.open_path(&c.long_path).map_err(hid_err)?;
-        let short = c.short_path.as_ref().and_then(|p| api.open_path(p).ok());
-        Ok(Transport { long, short, info: c.clone(), pending: VecDeque::new() })
+    pub fn open(c: &Candidate) -> Result<Transport> {
+        let long = Pipe::open(&c.long_path).map_err(Error::Hid)?;
+        // If the short collection exists it's required: receiver errors and "the mouse woke up"
+        // notifications arrive there. Right after plugging in, it may not be ready yet.
+        let short = c.short_path.as_ref().map(|p| Pipe::open(p)).transpose().map_err(Error::Hid)?;
+        Ok(Transport::new(Box::new(Pipes { long, short })))
+    }
+
+    pub fn new(io: Box<dyn Io>) -> Transport {
+        Transport { io, pending: VecDeque::new() }
     }
 
     pub fn has_short(&self) -> bool {
-        self.short.is_some()
-    }
-
-    fn read_raw(&mut self, timeout_ms: i32) -> Result<Option<Vec<u8>>> {
-        let mut buf = [0u8; 64];
-        if let Some(s) = &self.short {
-            let n = s.read_timeout(&mut buf, 0).map_err(hid_err)?;
-            if n > 0 {
-                return Ok(Some(buf[..n].to_vec()));
-            }
-        }
-        let n = self.long.read_timeout(&mut buf, timeout_ms).map_err(hid_err)?;
-        Ok((n > 0).then(|| buf[..n].to_vec()))
+        self.io.has_short()
     }
 
     fn stash(&mut self, r: Vec<u8>) {
@@ -200,11 +209,11 @@ impl Transport {
     }
 
     /// Next notification/event (the ones that arrived while waiting for responses come first).
-    pub fn next_report(&mut self, timeout_ms: i32) -> Result<Option<Vec<u8>>> {
+    pub fn next_report(&mut self, timeout: Option<Duration>, wake: Option<Wake>) -> Result<Option<Vec<u8>>> {
         if let Some(r) = self.pending.pop_front() {
             return Ok(Some(r));
         }
-        self.read_raw(timeout_ms)
+        self.io.read(timeout, wake).map_err(Error::Hid)
     }
 
     /// HID++ 2.0 request: function `func` of the feature at index `feature`; 16-byte response.
@@ -224,7 +233,7 @@ impl Transport {
         out[3] = (func << 4) | (sw & 0x0F);
         let n = params.len().min(16);
         out[4..4 + n].copy_from_slice(&params[..n]);
-        self.long.write(&out).map_err(hid_err)?;
+        self.io.write(&out).map_err(Error::Hid)?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -232,8 +241,7 @@ impl Transport {
             if now >= deadline {
                 return Err(Error::Timeout);
             }
-            let wait = (deadline - now).as_millis().clamp(1, 20) as i32;
-            let Some(r) = self.read_raw(wait)? else { continue };
+            let Some(r) = self.io.read(Some(deadline - now), None).map_err(Error::Hid)? else { continue };
             if r.len() >= 7 && r[1] == dev {
                 match r[0] {
                     REPORT_LONG | REPORT_VERY_LONG if r.len() >= LONG_LEN => {
@@ -267,11 +275,11 @@ impl Transport {
         params: [u8; 3],
         timeout: Duration,
     ) -> Result<[u8; 3]> {
-        let Some(short) = &self.short else {
+        if !self.has_short() {
             return Err(Error::Unsupported("short HID++ messages"));
-        };
+        }
         let out = [REPORT_SHORT, dev, sub_id, address, params[0], params[1], params[2]];
-        short.write(&out).map_err(hid_err)?;
+        self.io.write(&out).map_err(Error::Hid)?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -279,8 +287,7 @@ impl Transport {
             if now >= deadline {
                 return Err(Error::Timeout);
             }
-            let wait = (deadline - now).as_millis().clamp(1, 20) as i32;
-            let Some(r) = self.read_raw(wait)? else { continue };
+            let Some(r) = self.io.read(Some(deadline - now), None).map_err(Error::Hid)? else { continue };
             if r[0] == REPORT_SHORT && r.len() >= 7 && r[1] == dev {
                 if r[2] == SUB_ERROR_10 && r[3] == sub_id && r[4] == address {
                     return Err(Error::Hidpp10(r[5]));
@@ -300,8 +307,8 @@ mod tests {
 
     #[test]
     fn pairs_collections() {
-        let a = collection_key(br"\\?\hid#vid_046d&pid_c54d&mi_02&col01#a&1eb22274&0&0000#{4d1e55b4-f16f-11cf-88cb-001111000030}");
-        let b = collection_key(br"\\?\HID#VID_046D&PID_C54D&MI_02&COL02#a&1eb22274&0&0001#{4d1e55b4-f16f-11cf-88cb-001111000030}");
+        let a = collection_key(r"\\?\hid#vid_046d&pid_c54d&mi_02&col01#a&1eb22274&0&0000#{4d1e55b4-f16f-11cf-88cb-001111000030}");
+        let b = collection_key(r"\\?\hid#vid_046d&pid_c54d&mi_02&col02#a&1eb22274&0&0001#{4d1e55b4-f16f-11cf-88cb-001111000030}");
         assert_eq!(a, b);
     }
 }

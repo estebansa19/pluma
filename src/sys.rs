@@ -2,27 +2,43 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, INVALID_HANDLE_VALUE, POINT};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, INVALID_HANDLE_VALUE, POINT, WAIT_OBJECT_0};
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY};
 use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+    SetProcessWorkingSetSize, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
+use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, FindWindowW, GetCursorPos, IsIconic, MessageBoxW, PostMessageW, SetForegroundWindow,
-    ShowWindow, HICON, ICONINFO, MB_ICONERROR, MB_OK, SW_RESTORE, WM_CLOSE,
+    CreateIconIndirect, FindWindowW, GetCursorPos, GetWindowThreadProcessId, IsIconic, MessageBoxW, PostMessageW, SetForegroundWindow,
+    ShowWindow, HICON, ICONINFO, MB_ICONERROR, MB_OK, SW_HIDE, SW_RESTORE, WM_APP, WM_CLOSE,
 };
 
-pub const AGENT_CLASS: &str = "PlumaAgentWnd";
+/// Set at build time to run a development copy next to the installed one, with its own data.
+const SUFFIX: &str = match option_env!("PLUMA_SUFFIX") {
+    Some(s) => s,
+    None => "",
+};
+
+/// Name for things that must not clash with another copy of Pluma (mutexes, windows, folders).
+pub fn scoped(name: &str) -> String {
+    format!("{name}{SUFFIX}")
+}
+
+const AGENT_CLASS: &str = "PlumaAgentWnd";
 pub const UI_TITLE: &str = "Pluma";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "Pluma";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
@@ -33,7 +49,7 @@ pub fn wide(s: &str) -> Vec<u16> {
 /// Returns false if another instance already holds the mutex with that name.
 pub fn single_instance(name: &str) -> bool {
     unsafe {
-        let h = CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr());
+        let h = CreateMutexW(std::ptr::null(), 0, wide(&scoped(name)).as_ptr());
         if h.is_null() {
             return true;
         }
@@ -45,9 +61,41 @@ pub fn single_instance(name: &str) -> bool {
     }
 }
 
+fn modified(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Closes the open Pluma window if it belongs to an older executable than this one, so opening
+/// a new version doesn't just bring the old one to the front. Returns whether it closed.
+pub fn close_older_window() -> bool {
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide(&scoped(UI_TITLE)).as_ptr());
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let known = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) != 0;
+        let theirs = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        let ours = std::env::current_exe().ok();
+        // Checking the name too: any program could have a window called "Pluma".
+        let is_pluma = known && theirs.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Pluma.exe"));
+        let older = is_pluma && modified(&theirs) < ours.and_then(|p| modified(&p));
+        let closed = older && {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            WaitForSingleObject(process, 3000) == WAIT_OBJECT_0
+        };
+        CloseHandle(process);
+        closed
+    }
+}
+
 pub fn focus_ui_window() -> bool {
     unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), wide(UI_TITLE).as_ptr());
+        let hwnd = FindWindowW(std::ptr::null(), wide(&scoped(UI_TITLE)).as_ptr());
         if hwnd.is_null() {
             return false;
         }
@@ -59,13 +107,29 @@ pub fn focus_ui_window() -> bool {
     }
 }
 
+pub fn agent_class() -> Vec<u16> {
+    wide(&scoped(AGENT_CLASS))
+}
+
 pub fn agent_running() -> bool {
-    unsafe { !FindWindowW(wide(AGENT_CLASS).as_ptr(), std::ptr::null()).is_null() }
+    unsafe { !FindWindowW(agent_class().as_ptr(), std::ptr::null()).is_null() }
+}
+
+/// Message that asks the agent to let go of the dongle (wParam 1) or look for it again (0).
+pub const WM_AGENT_HOLD: u32 = WM_APP + 4;
+
+pub fn hold_agent(hold: bool) {
+    unsafe {
+        let hwnd = FindWindowW(agent_class().as_ptr(), std::ptr::null());
+        if !hwnd.is_null() {
+            PostMessageW(hwnd, WM_AGENT_HOLD, hold as usize, 0);
+        }
+    }
 }
 
 pub fn close_agent() {
     unsafe {
-        let hwnd = FindWindowW(wide(AGENT_CLASS).as_ptr(), std::ptr::null());
+        let hwnd = FindWindowW(agent_class().as_ptr(), std::ptr::null());
         if !hwnd.is_null() {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
@@ -78,7 +142,7 @@ pub fn install_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Programs")
-        .join("Pluma")
+        .join(scoped("Pluma"))
 }
 
 /// Stable path of the executable: if Pluma was opened from somewhere else (Downloads, a build
@@ -99,19 +163,29 @@ pub fn stable_exe() -> std::io::Result<PathBuf> {
     };
     if !up_to_date {
         std::fs::create_dir_all(install_dir())?;
-        // The installed agent might be using the file: close it before replacing it.
-        if agent_running() {
-            close_agent();
-            for _ in 0..30 {
-                if !agent_running() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+        // The installed agent might be using the file: close it before replacing it. Its window
+        // goes away slightly before the process does, so the copy may need a few tries.
+        close_agent();
+        let mut tries_left = 30;
+        while let Err(e) = std::fs::copy(&cur, &dst) {
+            if tries_left == 0 {
+                return Err(e);
             }
+            tries_left -= 1;
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        std::fs::copy(&cur, &dst)?;
     }
     Ok(dst)
+}
+
+/// If the background copy is older than this executable, replaces it and restarts the agent.
+/// Without this, opening a newly downloaded Pluma would leave the old agent running.
+pub fn update_installed() {
+    let cur = std::env::current_exe().ok().and_then(|p| modified(&p));
+    let Some(installed) = modified(&install_dir().join("Pluma.exe")) else { return };
+    if cur.is_some_and(|c| c > installed) && (agent_running() || autostart_enabled()) {
+        crate::log::write(&format!("updating the background copy to {}: {:?}", env!("CARGO_PKG_VERSION"), spawn_agent()));
+    }
 }
 
 pub fn spawn_agent() -> std::io::Result<()> {
@@ -136,7 +210,7 @@ pub fn trim_memory() {
 
 pub fn set_autostart(on: bool) -> bool {
     let key = wide(RUN_KEY);
-    let name = wide(RUN_VALUE);
+    let name = wide(&scoped("Pluma"));
     unsafe {
         if on {
             let Ok(exe) = stable_exe().map(|p| p.display().to_string()) else { return false };
@@ -158,7 +232,7 @@ pub fn set_autostart(on: bool) -> bool {
 
 pub fn autostart_enabled() -> bool {
     let key = wide(RUN_KEY);
-    let name = wide(RUN_VALUE);
+    let name = wide(&scoped("Pluma"));
     let mut size: u32 = 0;
     unsafe {
         RegGetValueW(
@@ -209,6 +283,37 @@ pub fn kill_ghub() {
     let _ = cmd.creation_flags(CREATE_NO_WINDOW).output();
 }
 
+/// Restarts a USB device through `pnputil`, elevated (Windows shows its permission prompt).
+pub fn restart_usb_device(instance_id: &str) -> Result<(), String> {
+    // It ends up in an elevated command line: accept only what an instance ID can contain.
+    if !instance_id.chars().all(|c| c.is_ascii_alphanumeric() || r"\&_.-".contains(c)) {
+        return Err(format!("Unexpected device ID: {instance_id}"));
+    }
+    let system = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let (verb, file) = (wide("runas"), wide(&format!(r"{system}\System32\pnputil.exe")));
+    let args = wide(&format!("/restart-device \"{instance_id}\""));
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = args.as_ptr();
+        info.nShow = SW_HIDE;
+        if ShellExecuteExW(&mut info) == 0 {
+            return Err("Windows didn't get permission to restart the dongle.".into());
+        }
+        let finished = WaitForSingleObject(info.hProcess, 20_000) == WAIT_OBJECT_0;
+        let mut code = u32::MAX;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        match code {
+            0 if finished => Ok(()),
+            _ => Err(format!("Windows couldn't restart the dongle (code {code}). Unplug it and plug it back in.")),
+        }
+    }
+}
+
 pub fn attach_parent_console() {
     unsafe {
         AttachConsole(ATTACH_PARENT_PROCESS);
@@ -235,6 +340,24 @@ pub fn error_box(text: &str) {
 pub fn open_folder(path: &std::path::Path) {
     let _ = std::fs::create_dir_all(path);
     let _ = Command::new("explorer").arg(path).spawn();
+}
+
+/// Maps a file read-only for the rest of the process. Unlike reading it, its pages are shared
+/// with every other program using the file and don't count as our own memory.
+pub fn map_file(path: &str) -> Option<&'static [u8]> {
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    unsafe {
+        let mapping = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null());
+        if mapping.is_null() {
+            return None;
+        }
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0).Value as *const u8;
+        CloseHandle(mapping); // the view keeps the mapping alive
+        // SAFETY: the view is never unmapped, and Windows doesn't let anyone write or truncate
+        // a file while it's mapped.
+        (!view.is_null()).then(|| std::slice::from_raw_parts(view, len))
+    }
 }
 
 // ---------- icon ----------
